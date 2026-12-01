@@ -23,6 +23,7 @@ flowchart LR
     DBT --> M["marts: trips per hour, daily revenue, zone revenue"]
     TLC --> S["PySpark jobs: clean, aggregate, benchmark"]
     S --> P["Parquet partitioned by pickup date"]
+    P --> B["S3-compatible bucket (Docker)"] --> DD["DuckDB SQL"]
 ```
 
 ## Results
@@ -73,6 +74,7 @@ The dbt models sit on top of `clean_yellow_trips`. The lineage graph from `dbt d
 * PySpark: processes large amounts of data, used to clean and aggregate the data.
 * Airflow: schedules and runs the pipeline steps automatically.
 * dbt (Postgres adapter): builds the analytics models on top of the clean table and tests them.
+* S3-compatible object storage (MinIO-style, in Docker) and DuckDB: hold the Spark Parquet output in a bucket and query it with SQL.
 * pytest and GitHub Actions: test the cleaning rules and run the tests on every push.
 
 ## Status
@@ -83,16 +85,20 @@ The dbt models sit on top of `clean_yellow_trips`. The lineage graph from `dbt d
 - Airflow (done): Airflow 3.3.0 on a custom image (pandas, pyarrow, psycopg) in Docker Compose (`airflow/`). The `taxi_pipeline` DAG downloads, validates, transforms (pandas) and loads (delete then insert by `source_month`) one month at a time, with retries (`retries=2`, `retry_delay=20s`), a sensor that waits for the month's file, and an alert log for failed tasks. It is scheduled monthly (`@monthly`) and was backfilled for 2026-05 to 2026-08; the load maps columns by name, so a month whose file lacks a column still loads. `retry_demo` shows a task failing once and succeeding on the retry.
 - Tests (done): the cleaning rules and file checks live in `airflow/dags/taxi_rules.py` and are covered by 14 pytest tests that run in GitHub Actions on every push (see Tests).
 - dbt (done): `dbt/taxi_dbt` has a source, two staging views, three mart tables, a zone lookup seed and 13 data tests; `dbt build` passes (19 of 19). See dbt.
+- Object storage (done): the Spark output is uploaded to an S3-compatible bucket and queried with DuckDB; the revenue total matches Postgres and dbt (see Object storage layer).
 
 ## Repo structure
 
 ```
 docker/              docker-compose.yml (Postgres, loader, Spark), Dockerfile.loader, Dockerfile.spark
+docker/docker-compose.minio.yml  S3-compatible object storage (MinIO-style) for the Spark output
 airflow/             Airflow's own docker-compose.yaml (official file, example DAGs off)
 airflow/Dockerfile   custom image: pandas, pyarrow, psycopg (versions in airflow/requirements.txt)
 airflow/dags/        DAGs: hello_dag, taxi_pipeline, retry_demo
 airflow/dags/taxi_rules.py  cleaning rules and file checks used by taxi_pipeline (no Airflow code, so it is easy to test)
 scripts/             load_data.py (Parquet -> staging table), make_charts.py (README charts)
+scripts/upload_to_s3.py  uploads output/trips_by_date to the bucket
+scripts/query_bucket.py  DuckDB SQL over the bucket
 docs/images/         screenshots and charts used in this README
 spark_jobs/          PySpark jobs: 00_hello, 01_clean, 02_aggregate, 03_benchmark, 04_memory_test
 sql/                 create_staging, create_clean, alter_clean, alter_clean_source_month, load_clean
@@ -229,6 +235,31 @@ taxi_dbt:
 The models are created in the `analytics` schema; the source is `public.clean_yellow_trips`.
 
 Version note: dbt is pinned in `requirements-dbt.txt` to dbt-core 1.13.0b1, a beta. On dbt-core 1.12.7, `dbt build` enabled dbt State on my machine and opened a browser sign-in page before running any model; I did not find a setting that turned it off reliably, so I stayed on the version that runs without it.
+
+## Object storage layer
+
+The Spark output (`output/trips_by_date`, Parquet partitioned by pickup date) is also uploaded to S3-compatible object storage running in Docker, and queried with SQL straight from the bucket. I did not have an AWS account for this project, so the storage runs locally. `scripts/upload_to_s3.py` uses boto3 and would target real S3 if `S3_ENDPOINT` is left unset (not tested against AWS).
+
+- Upload: 134 files, 73.1 MB (66 Parquet files plus Spark's checksum and `_SUCCESS` files).
+- Query: `scripts/query_bucket.py` reads the bucket with DuckDB (`read_parquet` with hive partitioning).
+
+| pickup_date | trips | revenue |
+|---|---|---|
+| 2026-08-19 | 104,685 | 3,077,809.76 |
+| 2026-08-20 | 136,144 | 4,327,427.23 |
+| 2026-08-21 | 100,481 | 3,143,615.01 |
+
+Total revenue over all partitions (reversals excluded) is 100,779,468.23, the same as the Postgres query q04 and the dbt test. The three days above are stored in 6 of the 66 Parquet files.
+
+Run it with the credentials from `.env` (`MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`), passed to the scripts through environment variables:
+```powershell
+docker compose --env-file .env -f docker\docker-compose.minio.yml up -d
+$env:S3_ENDPOINT = "http://localhost:9000"
+$env:S3_KEY = "<MINIO_ROOT_USER>"
+$env:S3_SECRET = "<MINIO_ROOT_PASSWORD>"
+python scripts\upload_to_s3.py
+python scripts\query_bucket.py
+```
 
 ## Tests
 
