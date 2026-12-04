@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.sdk import DAG
@@ -179,4 +180,9 @@ with DAG(
     transform = PythonOperator(task_id="transform_month", python_callable=transform_month, op_kwargs=month_arg)
     load = PythonOperator(task_id="load_month", python_callable=load_month, op_kwargs=month_arg)
 
-    wait >> download >> validate >> transform >> load
+    dbt_build = BashOperator(
+        task_id="dbt_build",
+        bash_command="/home/airflow/dbt-venv/bin/dbt build --project-dir /opt/airflow/dbt/taxi_dbt",
+    )
+
+    wait >> download >> validate >> transform >> load >> dbt_build

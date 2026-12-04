@@ -1,0 +1,12 @@
+taxi_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PROJECT_PG_HOST') }}"
+      port: "{{ env_var('PROJECT_PG_PORT') | as_number }}"
+      user: "{{ env_var('PROJECT_PG_USER') }}"
+      pass: "{{ env_var('PROJECT_PG_PASSWORD') }}"
+      dbname: "{{ env_var('PROJECT_PG_DB') }}"
+      schema: analytics
+      threads: 4
