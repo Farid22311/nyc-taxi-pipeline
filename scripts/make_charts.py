@@ -30,7 +30,7 @@ fig, ax = plt.subplots(figsize=(9, 4.5))
 ax.plot(q05.pickup_date, q05.revenue / 1e6, marker="o")
 ax.annotate("Aug 20: $%.2fM" % (spike.revenue / 1e6),
             xy=(spike.pickup_date, spike.revenue / 1e6),
-            xytext=(10, 10), textcoords="offset points")
+            xytext=(12, -4), textcoords="offset points", ha="left")
 ax.set_xlabel("Pickup date")
 ax.set_ylabel("Revenue (million USD)")
 ax.set_title("Daily revenue, August 2026 (reversals excluded)")
@@ -38,3 +38,4 @@ fig.autofmt_xdate()
 fig.tight_layout()
 fig.savefig(OUT + "/daily_revenue.png", dpi=150)
 plt.close(fig)
+

@@ -13,13 +13,14 @@ NYC TLC Yellow Taxi trips, monthly Parquet files, free and public, the files are
 flowchart LR
     TLC["TLC monthly Parquet files"]
     subgraph Airflow["Airflow: taxi_pipeline (monthly)"]
-        W["wait_for_file (sensor)"] --> D["download_month"] --> V["validate_file"] --> T["transform_month (pandas)"] --> L["load_month (delete, then insert by source_month)"]
+        W["wait_for_file (sensor)"] --> D["download_month"] --> V["validate_file"] --> T["transform_month (pandas)"] --> L["load_month (delete, then insert by source_month)"] --> DB["dbt_build (runs dbt build)"]
     end
     TLC --> W
     L --> PG[("Postgres: clean_yellow_trips")]
     PG --> Q["SQL queries q01 to q06"]
     Z["taxi_zone_lookup (dbt seed)"] --> DBT
     PG --> DBT["dbt: staging views + tests"]
+    DB --> DBT
     DBT --> M["marts: trips per hour, daily revenue, zone revenue"]
     TLC --> S["PySpark jobs: clean, aggregate, benchmark"]
     S --> P["Parquet partitioned by pickup date"]
@@ -28,7 +29,7 @@ flowchart LR
 
 ## Results
 
-Airflow runs the `taxi_pipeline` DAG monthly. The graph shows the five tasks, all green for one month:
+Airflow runs the `taxi_pipeline` DAG monthly. The graph shows the six tasks (the last one, `dbt_build`, runs `dbt build`), all green for one month:
 
 ![Airflow graph of taxi_pipeline, all tasks green](docs/images/airflow_graph.png)
 
@@ -82,7 +83,7 @@ The dbt models sit on top of `clean_yellow_trips`. The lineage graph from `dbt d
 - Week 1 (done): Postgres running via Docker Compose; raw August 2026 file loaded into a staging table (3,336,716 rows)
 - Week 2 (done): clean table designed and loaded (3,336,715 rows); six analytical queries (q01 to q06); loader runs in a Docker container
 - Week 3 (done): PySpark in a container. The cleaning job matches the Postgres clean table, the aggregation job writes output partitioned by pickup date, and a benchmark and a 4 GB memory test compare Spark with pandas.
-- Airflow (done): Airflow 3.3.0 on a custom image (pandas, pyarrow, psycopg) in Docker Compose (`airflow/`). The `taxi_pipeline` DAG downloads, validates, transforms (pandas) and loads (delete then insert by `source_month`) one month at a time, with retries (`retries=2`, `retry_delay=20s`), a sensor that waits for the month's file, and an alert log for failed tasks. It is scheduled monthly (`@monthly`) and was backfilled for 2026-05 to 2026-08; the load maps columns by name, so a month whose file lacks a column still loads. `retry_demo` shows a task failing once and succeeding on the retry.
+- Airflow (done): Airflow 3.3.0 on a custom image (pandas, pyarrow, psycopg) in Docker Compose (`airflow/`). The `taxi_pipeline` DAG downloads, validates, transforms (pandas) and loads (delete then insert by `source_month`) one month at a time, with retries (`retries=2`, `retry_delay=20s`), a sensor that waits for the month's file, and an alert log for failed tasks. It is scheduled monthly (`@monthly`) and was backfilled for 2026-05 to 2026-08; the load maps columns by name, so a month whose file lacks a column still loads. `retry_demo` shows a task failing once and succeeding on the retry. The last task, `dbt_build`, runs `dbt build` after the load, in a separate virtual environment inside the Airflow image (see dbt).
 - Tests (done): the cleaning rules and file checks live in `airflow/dags/taxi_rules.py` and are covered by 14 pytest tests that run in GitHub Actions on every push (see Tests).
 - dbt (done): `dbt/taxi_dbt` has a source, two staging views, three mart tables, a zone lookup seed and 13 data tests; `dbt build` passes (19 of 19). See dbt.
 - Object storage (done): the Spark output is uploaded to an S3-compatible bucket and queried with DuckDB; the revenue total matches Postgres and dbt (see Object storage layer).
@@ -94,6 +95,7 @@ docker/              docker-compose.yml (Postgres, loader, Spark), Dockerfile.lo
 docker/docker-compose.minio.yml  S3-compatible object storage (MinIO-style) for the Spark output
 airflow/             Airflow's own docker-compose.yaml (official file, example DAGs off)
 airflow/Dockerfile   custom image: pandas, pyarrow, psycopg (versions in airflow/requirements.txt)
+airflow/requirements-dbt.txt  pinned dbt versions installed in the Airflow image (own virtual environment)
 airflow/dags/        DAGs: hello_dag, taxi_pipeline, retry_demo
 airflow/dags/taxi_rules.py  cleaning rules and file checks used by taxi_pipeline (no Airflow code, so it is easy to test)
 scripts/             load_data.py (Parquet -> staging table), make_charts.py (README charts)
@@ -109,6 +111,7 @@ pytest.ini           pytest settings
 requirements-dev.txt test dependencies
 .github/workflows/tests.yml  GitHub Actions: runs pytest on every push
 dbt/taxi_dbt/        dbt project: models/staging, models/marts, seeds/taxi_zone_lookup.csv, tests/
+dbt/profiles_airflow/  dbt profile used inside Airflow (reads the PROJECT_PG_* variables, no secrets)
 requirements-dbt.txt pinned dbt versions
 data/                local Parquet files (not committed)
 data/downloads/      files downloaded by Airflow (not committed)
@@ -236,6 +239,14 @@ The models are created in the `analytics` schema; the source is `public.clean_ye
 
 Version note: dbt is pinned in `requirements-dbt.txt` to dbt-core 1.13.0b1, a beta. On dbt-core 1.12.7, `dbt build` enabled dbt State on my machine and opened a browser sign-in page before running any model; I did not find a setting that turned it off reliably, so I stayed on the version that runs without it.
 
+### dbt inside Airflow
+
+The last task of `taxi_pipeline` is `dbt_build`, a BashOperator that runs `/home/airflow/dbt-venv/bin/dbt build --project-dir /opt/airflow/dbt/taxi_dbt` after `load_month`. A failing dbt test fails the task, so it goes through the same retries and alert log as the others.
+
+- dbt is installed in its own virtual environment in the Airflow image, so its packages cannot conflict with Airflow's. `airflow/requirements-dbt.txt` is the same pinned list as `requirements-dbt.txt` without `dbt-state`, the package behind the sign-in page, because a task running in a container has nobody to close that page.
+- The compose file mounts `dbt/taxi_dbt` and `dbt/profiles_airflow` read-only. The container profile reads the connection from the `PROJECT_PG_*` variables that `load_month` already uses, so there is no second set of credentials.
+- Each run of `dbt build` rebuilds the models for every month in the table, not only the new month. That is fine at this size (about ten seconds in a local run); much larger data would need incremental models.
+
 ## Object storage layer
 
 The Spark output (`output/trips_by_date`, Parquet partitioned by pickup date) is also uploaded to S3-compatible object storage running in Docker, and queried with SQL straight from the bucket. I did not have an AWS account for this project, so the storage runs locally. `scripts/upload_to_s3.py` uses boto3 and would target real S3 if `S3_ENDPOINT` is left unset (not tested against AWS).
@@ -272,7 +283,7 @@ pytest -v
 ```
 GitHub Actions runs the same `pytest -v` on Python 3.13 on every push.
 
-The tests use small hand-made tables of a few rows, each built to trigger one rule. <!-- TODO Ahmed: one sentence on why, in your words -->
+The tests use small hand-made tables of a few rows, each built to trigger one rule. Each table is built to trigger one rule, so a failing test points at that rule and the expected result can be checked by eye; the real file has about 3.3 million rows, which is slow to run and makes a failure hard to trace.
 
 Not covered by automated tests: the Postgres load (checked by rerunning a month and comparing the `deleted` and `inserted` counts in the log), the DAG wiring, and the sensor's timing (checked by hand with the `2099-01` run).
 
@@ -427,7 +438,7 @@ docker compose exec airflow-scheduler ls /opt/airflow/dags
 docker compose exec airflow-scheduler ls /opt/airflow/data
 ```
 
-Trigger `taxi_pipeline` in the UI and enter a `month` such as `2026-08`. The four tasks run in order: `download_month`, `validate_file`, `transform_month`, `load_month`. The downloaded file lands in `data/downloads/` and the cleaned file in `data/clean/`, not in `data/`, so the Spark and benchmark file patterns still match only the original files. Running the same month twice skips the download (the file already exists), and downloads and cleaned files are written to a `.part` file and renamed only when complete. The load deletes the month's rows and inserts the new ones in one transaction. For `2026-08` the `load_month` log should show `deleted 3336715 rows, inserted 3336715 rows` on every run. Check the table:
+Trigger `taxi_pipeline` in the UI and enter a `month` such as `2026-08`. The tasks run in order: `wait_for_file`, `download_month`, `validate_file`, `transform_month`, `load_month`, `dbt_build`. The downloaded file lands in `data/downloads/` and the cleaned file in `data/clean/`, not in `data/`, so the Spark and benchmark file patterns still match only the original files. Running the same month twice skips the download (the file already exists), and downloads and cleaned files are written to a `.part` file and renamed only when complete. The load deletes the month's rows and inserts the new ones in one transaction. For `2026-08` the `load_month` log should show `deleted 3336715 rows, inserted 3336715 rows` on every run. Check the table:
 ```powershell
 docker exec -it docker-postgres-1 psql -U <user> -d <db> -c "SELECT source_month, COUNT(*), COUNT(*) FILTER (WHERE is_reversal) AS reversals FROM clean_yellow_trips GROUP BY 1 ORDER BY 1;"
 ```
@@ -466,3 +477,8 @@ dbt seed
 dbt build
 ```
 `dbt debug` should end with `All checks passed!`, and `dbt build` with `ERROR=0`. The zone lookup is a CSV in `dbt/taxi_dbt/seeds/`, downloaded from the TLC trip record page. To browse the models and the lineage graph: `dbt docs generate`, then `dbt docs serve --port 8081` (Airflow uses 8080).
+
+In Airflow, the `dbt_build` task runs the same `dbt build` inside the container. Rebuild the image after changing `airflow/requirements-dbt.txt` (`docker compose build` in `airflow/`), and check the connection from the worker with:
+```powershell
+docker compose exec airflow-worker /home/airflow/dbt-venv/bin/dbt debug --project-dir /opt/airflow/dbt/taxi_dbt
+```
